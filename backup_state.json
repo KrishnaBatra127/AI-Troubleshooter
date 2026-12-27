@@ -1,0 +1,58 @@
+{
+  "timestamp_unix": 1798322754,
+  "step": 1,
+  "app_name": "Laptop Power Switcher",
+  "action_tool": "pause_vendor_service",
+  "action_arguments": {
+    "service_name": "ArmouryCrateControlInterface"
+  },
+  "undo": {
+    "strategy": "command",
+    "tool_name": "resume_vendor_service"
+  },
+  "pre_action_snapshot": {
+    "active_gpu": {
+      "driver_version": "32.0.15.6614",
+      "igpu_name": "AMD Radeon 780M Graphics",
+      "name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "pnp_device_id": "PCI\\VEN_10DE&DEV_28E0&SUBSYS_14631043"
+    },
+    "app_name": "Laptop Power Switcher",
+    "current_refresh_rate_hz": 165,
+    "host_diagnostics": {
+      "config_path": "C:\\Users\\<USER_1>\\AppData\\Local\\LaptopPowerSwitcher\\state.json",
+      "hostname": "<HOST_1>",
+      "local_ip": "<IP_1>",
+      "log_path": "C:\\Users\\<USER_1>\\AppData\\Local\\LaptopPowerSwitcher\\switcher.log",
+      "mac_address": "<MAC_1>",
+      "serial_number": "<SERIAL_1>",
+      "telemetry_header": "Bearer [REDACTED_SECRET]",
+      "user_email": "<EMAIL_1>",
+      "user_sid": "<SID_1>"
+    },
+    "power_source": "Battery",
+    "recent_events": [
+      {
+        "event_id": 105,
+        "message": "Power source change detected (AC -> Battery).",
+        "source": "Kernel-Power"
+      },
+      {
+        "event_id": 10016,
+        "message": "ArmouryCrateControlInterface requested display profile refresh (165Hz).",
+        "source": "DistributedCOM"
+      }
+    ],
+    "refresh_rate_label": "165Hz",
+    "refresh_rate_override_detected": true,
+    "target_battery_refresh_hz": 60,
+    "vendor_services": [
+      {
+        "name": "ArmouryCrateControlInterface",
+        "overriding_refresh_rate": true,
+        "status": "Running",
+        "vendor": "ASUSTeK"
+      }
+    ]
+  }
+}

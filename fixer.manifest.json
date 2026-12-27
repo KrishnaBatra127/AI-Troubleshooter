@@ -1,0 +1,69 @@
+{
+  "schema_version": "1.0",
+  "app_name": "Laptop Power Switcher",
+  "tools": [
+    {
+      "name": "get_power_environment",
+      "type": "read_only",
+      "description": "Reads current power source, display refresh rate, active GPU, conflicting vendor services, and recent Windows power events.",
+      "risk_level": "none",
+      "requires_admin": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "pause_vendor_service",
+      "type": "write_action",
+      "description": "Temporarily pauses a vendor utility service that overrides display refresh rate while on battery power.",
+      "risk_level": "low",
+      "requires_admin": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "service_name": {
+            "type": "string",
+            "description": "Name of the vendor service to pause."
+          }
+        },
+        "required": ["service_name"],
+        "additionalProperties": false
+      },
+      "undo": {
+        "strategy": "command",
+        "tool_name": "resume_vendor_service"
+      },
+      "verify_sensor": {
+        "tool_name": "get_power_environment",
+        "delay_seconds": 2
+      }
+    },
+    {
+      "name": "resume_vendor_service",
+      "type": "write_action",
+      "description": "Resumes a previously paused vendor utility service (undo target for pause_vendor_service).",
+      "risk_level": "low",
+      "requires_admin": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "service_name": {
+            "type": "string",
+            "description": "Name of the vendor service to resume."
+          }
+        },
+        "required": ["service_name"],
+        "additionalProperties": false
+      },
+      "undo": {
+        "strategy": "none"
+      },
+      "verify_sensor": {
+        "tool_name": "get_power_environment",
+        "delay_seconds": 2
+      }
+    }
+  ]
+}
