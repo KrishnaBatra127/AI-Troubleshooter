@@ -1,10 +1,68 @@
 use crate::llm::LlmRequest;
+use crate::model_probe::{is_length_truncated, ModelProfile};
 use crate::redactor::RedactionSummary;
 use crate::state_machine::{
     ApprovalCard, ApprovalDecision, HarnessUi, PostVerifyDecision, State, VerificationReport,
 };
+use serde_json::Value;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+
+pub fn print_model_probe_report(profile: &ModelProfile, cache_path: &Path, from_cache: bool) {
+    let source = if from_cache {
+        format!("cached ({})", cache_path.display())
+    } else {
+        format!("fresh probe (saved to {})", cache_path.display())
+    };
+    let opt_u32 = |v: Option<u32>| {
+        v.map(|n| n.to_string())
+            .unwrap_or_else(|| "n/a".to_string())
+    };
+    println!("\n[MODEL_PROBE] One-time model capability check");
+    println!("  Source:                 {}", source);
+    println!("  Provider / Model:       {} / {}", profile.provider, profile.model);
+    println!("  API URL:                {}", profile.api_url);
+    println!("  OK / Valid JSON:        {} / {}", profile.ok, profile.valid_json);
+    println!("  Prompt tokens:          {}", opt_u32(profile.prompt_tokens));
+    println!("  Completion tokens:      {}", opt_u32(profile.completion_tokens));
+    println!("  Reasoning tokens:       {}", opt_u32(profile.reasoning_tokens));
+    println!(
+        "  Finish reason:          {}",
+        profile.finish_reason.as_deref().unwrap_or("n/a")
+    );
+    match profile.recommended_max_tokens {
+        Some(cap) if is_length_truncated(profile.finish_reason.as_deref()) => {
+            println!(
+                "  Recommended max_tokens: {} (output truncated — raise cap)",
+                cap
+            );
+        }
+        Some(cap) => println!("  Recommended max_tokens: {}", cap),
+        None => println!("  Recommended max_tokens: n/a"),
+    }
+    if let Some(err) = &profile.error {
+        println!("  Error:                  {}", err);
+    }
+    println!("  Tested at (unix):       {}", profile.tested_at);
+}
+
+pub fn print_live_probe_report(summary: &RedactionSummary, sanitized: &Value) {
+    println!("\n[LIVE_PROBE] Read-only Windows power diagnostics (non-Admin)");
+    println!(
+        "  Privacy (live probe output): {}",
+        summary.format_summary()
+    );
+    println!("  ┌─ Sanitized Probe JSON ─────────────────────────────────────");
+    match serde_json::to_string_pretty(sanitized) {
+        Ok(pretty) => {
+            for line in pretty.lines() {
+                println!("  │ {}", line);
+            }
+        }
+        Err(e) => println!("  │ (failed to serialize probe JSON: {})", e),
+    }
+    println!("  └────────────────────────────────────────────────────────────");
+}
 
 pub struct TerminalUi {
     pub always_preview: bool,

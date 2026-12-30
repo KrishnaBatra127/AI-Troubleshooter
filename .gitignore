@@ -1,0 +1,6 @@
+﻿/target/
+backup_state.json
+model_profile.json
+.env
+.env.*
+.vscode/

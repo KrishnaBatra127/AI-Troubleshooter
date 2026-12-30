@@ -210,6 +210,29 @@ pub enum Provider {
     Gemini,
 }
 
+impl Provider {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Provider::OpenAiCompatible => "openai",
+            Provider::Gemini => "gemini",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageStats {
+    pub prompt_tokens: Option<u32>,
+    pub completion_tokens: Option<u32>,
+    pub reasoning_tokens: Option<u32>,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawCompletion {
+    pub text: String,
+    pub usage: UsageStats,
+}
+
 #[derive(Debug, Clone)]
 pub struct HttpLlmConfig {
     pub provider: Provider,
@@ -308,7 +331,14 @@ impl HttpLlmClient {
         Ok(Self::new(HttpLlmConfig::from_env()?))
     }
 
-    fn call_openai(&self, request: &LlmRequest) -> Result<String, LlmError> {
+    pub fn complete_raw(&self, request: &LlmRequest) -> Result<RawCompletion, LlmError> {
+        match self.config.provider {
+            Provider::OpenAiCompatible => self.call_openai(request),
+            Provider::Gemini => self.call_gemini(request),
+        }
+    }
+
+    fn call_openai(&self, request: &LlmRequest) -> Result<RawCompletion, LlmError> {
         let body = build_openai_payload(&self.config.model, request)?;
 
         let resp = self
@@ -328,13 +358,10 @@ impl HttpLlmClient {
             .into_json()
             .map_err(|e| LlmError(format!("invalid JSON response from provider: {}", e)))?;
 
-        json.pointer("/choices/0/message/content")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| LlmError("response missing choices[0].message.content".into()))
+        parse_openai_response(&json)
     }
 
-    fn call_gemini(&self, request: &LlmRequest) -> Result<String, LlmError> {
+    fn call_gemini(&self, request: &LlmRequest) -> Result<RawCompletion, LlmError> {
         let user_content = serde_json::to_string_pretty(&json!({
             "app_name": request.app_name,
             "step": request.step,
@@ -377,12 +404,7 @@ impl HttpLlmClient {
             .into_json()
             .map_err(|e| LlmError(format!("invalid JSON response from Gemini: {}", e)))?;
 
-        json.pointer("/candidates/0/content/parts/0/text")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| {
-                LlmError("response missing candidates[0].content.parts[0].text".into())
-            })
+        parse_gemini_response(&json)
     }
 }
 
@@ -395,17 +417,102 @@ impl LlmClient for HttpLlmClient {
     }
 
     fn decide(&self, request: &LlmRequest) -> Result<LlmDecision, LlmError> {
-        let raw_text = match self.config.provider {
-            Provider::OpenAiCompatible => self.call_openai(request)?,
-            Provider::Gemini => self.call_gemini(request)?,
-        };
-        let cleaned = strip_markdown_fences(&raw_text);
+        let raw = self.complete_raw(request)?;
+        let cleaned = strip_markdown_fences(&raw.text);
         serde_json::from_str::<LlmDecision>(cleaned).map_err(|e| {
             LlmError(format!(
                 "failed to parse LLM decision JSON ({}): {}",
                 e, cleaned
             ))
         })
+    }
+}
+
+pub fn parse_openai_response(json: &Value) -> Result<RawCompletion, LlmError> {
+    let text = json
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| LlmError("response missing choices[0].message.content".into()))?;
+
+    let finish_reason = json
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let usage = UsageStats {
+        prompt_tokens: json
+            .pointer("/usage/prompt_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        completion_tokens: json
+            .pointer("/usage/completion_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        reasoning_tokens: json
+            .pointer("/usage/completion_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        finish_reason,
+    };
+
+    Ok(RawCompletion { text, usage })
+}
+
+pub fn parse_gemini_response(json: &Value) -> Result<RawCompletion, LlmError> {
+    let text = json
+        .pointer("/candidates/0/content/parts/0/text")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            LlmError("response missing candidates[0].content.parts[0].text".into())
+        })?;
+
+    let finish_reason = json
+        .pointer("/candidates/0/finishReason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let usage = UsageStats {
+        prompt_tokens: json
+            .pointer("/usageMetadata/promptTokenCount")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        completion_tokens: json
+            .pointer("/usageMetadata/candidatesTokenCount")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        reasoning_tokens: json
+            .pointer("/usageMetadata/thoughtsTokenCount")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        finish_reason,
+    };
+
+    Ok(RawCompletion { text, usage })
+}
+
+pub fn scrub_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret, "[REDACTED_SECRET]")
+    }
+}
+
+impl HttpLlmConfig {
+    pub fn scrub_error(&self, text: &str) -> String {
+        scrub_secret(text, &self.api_key)
+    }
+
+    #[cfg(test)]
+    pub fn for_test(provider: Provider, api_url: &str, model: &str, api_key: &str) -> Self {
+        Self {
+            provider,
+            api_url: api_url.to_string(),
+            model: model.to_string(),
+            api_key: api_key.to_string(),
+        }
     }
 }
 
@@ -452,7 +559,7 @@ fn build_openai_payload(model: &str, request: &LlmRequest) -> Result<Value, LlmE
     }))
 }
 
-fn strip_markdown_fences(s: &str) -> &str {
+pub fn strip_markdown_fences(s: &str) -> &str {
     let trimmed = s.trim();
     if let Some(rest) = trimmed.strip_prefix("```json") {
         if let Some(inner) = rest.strip_suffix("```") {

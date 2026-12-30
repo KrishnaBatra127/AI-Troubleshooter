@@ -2,13 +2,16 @@ mod cli;
 mod llm;
 mod manifest;
 mod mock_tools;
+mod model_probe;
 mod redactor;
 mod state_machine;
+mod windows_probe;
 
-use cli::TerminalUi;
-use llm::{HttpLlmClient, LlmClient, MockLlmClient};
+use cli::{print_live_probe_report, print_model_probe_report, TerminalUi};
+use llm::{HttpLlmClient, HttpLlmConfig, LlmClient, MockLlmClient};
 use manifest::Manifest;
 use mock_tools::MockEnvironment;
+use redactor::Redactor;
 use state_machine::{Harness, State};
 use std::env;
 use std::path::PathBuf;
@@ -17,6 +20,9 @@ use std::process::ExitCode;
 struct CliArgs {
     mock: bool,
     mock_revert: bool,
+    live_probe: bool,
+    probe_model: bool,
+    retest_model: bool,
     manifest_path: PathBuf,
     backup_path: PathBuf,
     preview: bool,
@@ -28,6 +34,9 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut args = CliArgs {
         mock: false,
         mock_revert: false,
+        live_probe: false,
+        probe_model: false,
+        retest_model: false,
         manifest_path: PathBuf::from("fixer.manifest.json"),
         backup_path: PathBuf::from("backup_state.json"),
         preview: false,
@@ -42,6 +51,12 @@ fn parse_args() -> Result<CliArgs, String> {
             "--mock-revert" => {
                 args.mock = true;
                 args.mock_revert = true;
+            }
+            "--live-probe" => args.live_probe = true,
+            "--probe-model" => args.probe_model = true,
+            "--retest-model" => {
+                args.probe_model = true;
+                args.retest_model = true;
             }
             "--preview" => args.preview = true,
             "--auto-approve" => args.auto_approve = true,
@@ -75,6 +90,9 @@ USAGE:
   ai-troubleshooter [OPTIONS]
 
 OPTIONS:
+  --live-probe        Run real non-Admin Windows power probe, redact, print JSON, and exit
+  --probe-model       Run cached one-time synthetic probe for configured LLM and exit
+  --retest-model      Force a fresh one-time synthetic model probe (updates model_profile.json)
   --mock              Use offline MockLlmClient (no API key or credits needed)
   --mock-revert       Same as --mock, plus simulate OEM reverting to 165Hz during VERIFYING
   --manifest <path>   Path to fixer.manifest.json (default: fixer.manifest.json)
@@ -104,6 +122,59 @@ fn main() -> ExitCode {
     if args.help {
         print_usage();
         return ExitCode::SUCCESS;
+    }
+
+    if args.live_probe {
+        println!("============================================================");
+        println!("AI Troubleshooter Sidecar Prototype");
+        println!("Mode:           LIVE PROBE (read-only, non-Admin)");
+        println!("============================================================");
+
+        let raw = match windows_probe::run_get_power_environment() {
+            Ok(data) => data,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::from(1);
+            }
+        };
+
+        let mut redactor = Redactor::new();
+        let (sanitized, summary) = redactor.redact_json(&raw);
+        print_live_probe_report(&summary, &sanitized);
+        return ExitCode::SUCCESS;
+    }
+
+    if args.probe_model {
+        println!("============================================================");
+        println!("AI Troubleshooter Sidecar Prototype");
+        println!(
+            "Mode:           {}",
+            if args.retest_model {
+                "MODEL PROBE (forced retest)"
+            } else {
+                "MODEL PROBE (cached)"
+            }
+        );
+        println!("============================================================");
+
+        let config = match HttpLlmConfig::from_env() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::from(1);
+            }
+        };
+
+        let cache_path = PathBuf::from("model_profile.json");
+        let from_cache =
+            !args.retest_model && model_probe::load_cached_profile(&config, &cache_path).is_some();
+        let profile = model_probe::load_or_run_probe(&config, &cache_path, args.retest_model);
+        print_model_probe_report(&profile, &cache_path, from_cache);
+        return if profile.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(2)
+        };
     }
 
     let manifest = match Manifest::load_from_path(&args.manifest_path) {
