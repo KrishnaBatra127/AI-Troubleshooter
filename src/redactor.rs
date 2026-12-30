@@ -105,7 +105,7 @@ impl Redactor {
             re_bearer: Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{8,}").unwrap(),
             re_api_key: Regex::new(r"\b(?:sk-[A-Za-z0-9_\-]{10,}|AIza[0-9A-Za-z_\-]{16,}|ghp_[A-Za-z0-9]{20,})\b").unwrap(),
             re_kv_secret: Regex::new(
-                r#"(?i)\b(password|passwd|secret|api_?key|access_?token|auth_?token)\s*([:=])\s*(?:"([^"]+)"|'([^']+)'|([^\s,;]+))"#,
+                r#"(?i)\b([A-Za-z0-9_]*(?:API_?KEY|CLIENT_?SECRET|ACCESS_?KEY|PRIVATE_?KEY|SECRET|PASSWORD|PASSWD|TOKEN|_KEY|_TOKEN)[A-Za-z0-9_]*)(\s*[:=]\s*)(?:"([^"]+)"|'([^']+)'|([^\s,;]+))"#,
             )
             .unwrap(),
 
@@ -264,30 +264,43 @@ impl Redactor {
             summary.secrets += 1;
             "[REDACTED_SECRET]"
         });
-        let out = self
-            .re_kv_secret
-            .replace_all(&out, |caps: &regex::Captures| {
-                let raw_val = caps
-                    .get(3)
-                    .or_else(|| caps.get(4))
-                    .or_else(|| caps.get(5))
-                    .map(|m| m.as_str())
-                    .unwrap_or("");
-                if raw_val == "[REDACTED_SECRET]" {
-                    return caps[0].to_string();
-                }
+        let mut kv_out = String::with_capacity(out.len());
+        let mut last = 0;
+        for caps in self.re_kv_secret.captures_iter(&out) {
+            let full = caps.get(0).unwrap();
+            let key = &caps[1];
+            let sep = &caps[2];
+            let raw_val = caps
+                .get(3)
+                .or_else(|| caps.get(4))
+                .or_else(|| caps.get(5))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            let key_upper = key.to_ascii_uppercase();
+            let preceded_by_backslash = out[..full.start()].ends_with('\\');
+            let is_hardware_id_token = preceded_by_backslash
+                || key_upper.starts_with("DEV_")
+                || key_upper.starts_with("VEN_");
+
+            kv_out.push_str(&out[last..full.start()]);
+            if is_hardware_id_token || raw_val == "[REDACTED_SECRET]" {
+                kv_out.push_str(full.as_str());
+            } else {
                 summary.secrets += 1;
-                let key = &caps[1];
-                let sep = &caps[2];
+                kv_out.push_str(key);
+                kv_out.push_str(sep);
                 if caps.get(3).is_some() {
-                    format!("{}{}\"[REDACTED_SECRET]\"", key, sep)
+                    kv_out.push_str("\"[REDACTED_SECRET]\"");
                 } else if caps.get(4).is_some() {
-                    format!("{}{}'[REDACTED_SECRET]'", key, sep)
+                    kv_out.push_str("'[REDACTED_SECRET]'");
                 } else {
-                    format!("{}{}[REDACTED_SECRET]", key, sep)
+                    kv_out.push_str("[REDACTED_SECRET]");
                 }
-            });
-        out.into_owned()
+            }
+            last = full.end();
+        }
+        kv_out.push_str(&out[last..]);
+        kv_out
     }
 
     fn redact_emails(&mut self, input: &str, summary: &mut RedactionSummary) -> String {
@@ -591,5 +604,43 @@ mod tests {
         assert_eq!(text, "Redacted 2 paths, 1 IP");
         assert!(!text.contains("secretname"));
         assert!(!text.contains("10.0.0.1"));
+    }
+
+    #[test]
+    fn redacts_generic_env_secret_assignments() {
+        let mut r = Redactor::new();
+        let input = "GROQ_KEY=abc123xyz\nDB_PASSWORD: \"my_super_secret\"\ncustom_token='tok_999'\nAWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI";
+        let (out, sum) = r.redact_str(input);
+
+        assert!(!out.contains("abc123xyz"));
+        assert!(!out.contains("my_super_secret"));
+        assert!(!out.contains("tok_999"));
+        assert!(!out.contains("wJalrXUtnFEMI"));
+
+        assert!(out.contains("GROQ_KEY=[REDACTED_SECRET]"));
+        assert!(out.contains("DB_PASSWORD: \"[REDACTED_SECRET]\""));
+        assert!(out.contains("custom_token='[REDACTED_SECRET]'"));
+        assert!(out.contains("AWS_SECRET_ACCESS_KEY=[REDACTED_SECRET]"));
+        assert_eq!(sum.secrets, 4);
+    }
+
+    #[test]
+    fn hardware_ids_remain_intact_and_do_not_increment_secret_count() {
+        let mut r = Redactor::new();
+        let input = "PCI\\VEN_10DE&DEV_28A0&SUBSYS_1234&REV_A1 USB\\VID_046D&PID_C52B ACPI\\PNP0C0A HID\\VID_046D&PID_C52B&MI_00 DEV_FAKE_KEY=123 VEN_FAKE_TOKEN=456 ACPI\\SOME_KEY=789";
+        let (out, sum) = r.redact_str(input);
+
+        assert_eq!(out, input);
+        assert_eq!(sum.secrets, 0);
+    }
+
+    #[test]
+    fn already_redacted_secrets_are_not_double_redacted() {
+        let mut r = Redactor::new();
+        let input = "GROQ_KEY=[REDACTED_SECRET] DB_PASSWORD: \"[REDACTED_SECRET]\" custom_token='[REDACTED_SECRET]' Bearer [REDACTED_SECRET]";
+        let (out, sum) = r.redact_str(input);
+
+        assert_eq!(out, input);
+        assert_eq!(sum.secrets, 0);
     }
 }
