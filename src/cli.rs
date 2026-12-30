@@ -77,9 +77,13 @@ pub fn print_live_diagnose_report(
         }
         if let Some(causes) = parsed.get("likely_root_causes").and_then(Value::as_array) {
             println!("  │ Likely root cause(s):");
-            for c in causes {
-                if let Some(s) = c.as_str() {
-                    println!("  │   - {}", s);
+            if causes.is_empty() {
+                println!("  │   (none — telemetry looks normal)");
+            } else {
+                for c in causes {
+                    if let Some(s) = c.as_str() {
+                        println!("  │   - {}", s);
+                    }
                 }
             }
         }

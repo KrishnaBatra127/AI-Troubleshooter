@@ -20,7 +20,7 @@ use std::time::Duration;
 
 const PROTOCOL_VERSION_DEFAULT: &str = "2024-11-05";
 const SERVER_NAME: &str = "ai-troubleshooter-sidecar";
-const SERVER_VERSION: &str = "0.2.0";
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const ERR_PARSE: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
@@ -1204,7 +1204,7 @@ mod tests {
         assert_eq!(init["id"], 1);
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(init["result"]["serverInfo"]["name"], "ai-troubleshooter-sidecar");
-        assert_eq!(init["result"]["serverInfo"]["version"], "0.2.0");
+        assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
         assert!(init["result"]["capabilities"]["tools"].is_object());
 
         let default_ver = server
