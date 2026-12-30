@@ -1,110 +1,128 @@
-# AI Troubleshooter Harness (Prototype)
+﻿```markdown
+# AI Troubleshooter Sidecar
 
-A minimal, single-binary Rust prototype for an embeddable, cloud-first AI troubleshooting sidecar designed for desktop software products — demonstrated with a simulated **Laptop Power Switcher** target (ASUS laptop where `ArmouryCrateControlInterface` overrides the display refresh rate to `165Hz` on battery instead of `60Hz`).
+A local, read-only-first Rust troubleshooting sidecar for Windows power and GPU telemetry, exposed via CLI and an MCP (`stdio`) JSON-RPC 2.0 bridge.
 
-No real Windows Admin or PowerShell commands are executed in this prototype.
+## Overview
 
-## File Tree
+- **Read-only telemetry (`windows_probe`):** Collects non-Admin power source, display refresh rate, GPU/driver info, recent `Kernel-Power` events, and vendor service status.
+- **Two-pass privacy redaction (`Redactor`):** Scrubs PII and secrets before any snapshot leaves the machine while preserving hardware identifiers.
+- **OpenAI-compatible & Gemini support:** Works with Groq, OpenAI, Gemini, or local OpenAI-compatible endpoints.
+- **Version:** `0.3.1` (MCP `serverInfo.version` stays synced with `Cargo.toml` via `env!("CARGO_PKG_VERSION")`).
 
-```text
-.
-├── Cargo.toml
-├── fixer.manifest.json
-├── README.md
-└── src/
-    ├── main.rs           # Entry point and CLI flag parsing
-    ├── manifest.rs       # Loads and validates fixer.manifest.json invariants
-    ├── redactor.rs       # Deterministic, session-scoped PII/secret sanitizer
-    ├── mock_tools.rs     # Simulated Laptop Power Switcher environment & tools
-    ├── llm.rs            # LlmClient trait, MockLlmClient, and HttpLlmClient
-    ├── state_machine.rs  # Bounded troubleshooting loop + guardrails + backup flush
-    └── cli.rs            # Terminal UI (redaction summary, preview, approval card)
-```
+---
 
-## Core Safety & Privacy Features
+## CLI Modes
 
-- **Manifest invariants (`src/manifest.rs`)**:
-  - `read_only` tools must have `risk_level: "none"` and `requires_admin: false`.
-  - `write_action` tools must have `risk_level` in `low | medium | high`, plus both `undo` (`strategy`: `command | backup_file | none`) and `verify_sensor` (`tool_name`, `delay_seconds`).
-  - Rejects duplicate tool names, missing undo/sensor targets, and non-`read_only` verification sensors.
-- **Deterministic privacy redactor (`src/redactor.rs`)**:
-  - Runs after every tool call and again right before sending any payload to the model.
-  - Replaces PII/secrets with consistent session-scoped placeholders (`<USER_1>`, `<HOST_1>`, `<IP_1>`, `<EMAIL_1>`, `<SID_1>`, `<MAC_1>`, `<SERIAL_1>`, `[REDACTED_SECRET]`).
-  - Preserves hardware diagnostic IDs (`PCI\VEN_10DE&DEV_28E0&SUBSYS_14631043`), GPU names, refresh rates (`165Hz`/`60Hz`), driver versions (`32.0.15.6614`), and Windows Event IDs (`105`, `10016`).
-  - Logs counts only (e.g., `Redacted 2 paths, 1 host, 1 IP, 1 email, 1 SID, 1 MAC, 1 serial, 1 secret`).
-- **Bounded state machine (`src/state_machine.rs`)**:
-  - `DISCOVERING -> THINKING -> AWAITING_APPROVAL -> APPLYING -> VERIFYING -> DONE | ROLLED_BACK | ESCALATED`.
-  - Hard `max_steps = 5` limit and a duplicate-action blocker that refuses to run the exact same failing action twice in a row.
-  - Writes and flushes (`sync_all()`) `backup_state.json` to disk **before** applying any `write_action`.
+| Command | Description |
+| :--- | :--- |
+| `ai-troubleshooter --live-diagnose` | Runs `windows_probe`, redacts output (two passes), queries the configured LLM with `tools: []` (zero write actions), and prints a structured diagnosis. |
+| `ai-troubleshooter --live-diagnose --preview` | Same as above, plus prints the sanitized outbound JSON payload before sending it to the LLM. |
+| `ai-troubleshooter --mcp` | Starts the JSON-RPC 2.0 MCP server over `stdio`. Diagnostics and privacy logs go to `stderr`; protocol frames go to `stdout`. |
+| `ai-troubleshooter --mock` | Runs the troubleshooting flow using offline mock actions/responses. |
+| `ai-troubleshooter --mock-revert` | Runs the offline mock rollback/revert flow. |
+| `ai-troubleshooter --live-probe` | Runs only the read-only Windows telemetry probe. |
+| `ai-troubleshooter --probe-model` | Probes the configured LLM endpoint/model capabilities and caches `model_profile.json`. |
+| `ai-troubleshooter --retest-model` | Retests the configured model and updates `model_profile.json`. |
 
-## Running the Prototype
+---
 
-### 1. Mock mode (offline, no API key required)
+## Environment Variables
 
-```powershell
-cargo run -- --mock
-```
+| Variable | Required | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `TROUBLESHOOTER_PROVIDER` | No | `openai` | `openai` (OpenAI-compatible) or `gemini`. |
+| `TROUBLESHOOTER_API_KEY` | Yes (live) | — | Primary API key. Falls back to `OPENAI_API_KEY` or `GEMINI_API_KEY` depending on provider. |
+| `TROUBLESHOOTER_API_URL` | No | Provider default | Endpoint override for OpenAI-compatible gateways (e.g., Groq or Ollama). |
+| `TROUBLESHOOTER_MODEL` | No | Provider default | Model name override (e.g., `openai/gpt-oss-120b` on Groq). |
 
-Useful flags:
-
-- `--mock-revert` — same as `--mock`, plus simulates `ArmouryCrateControlInterface` silently reverting the refresh rate back to `165Hz` during `VERIFYING`.
-- `--preview` — always print the exact sanitized JSON payload before sending.
-- `--auto-approve` — automatically approve the proposed fix (for scripted smoke tests).
-- `--manifest <path>` — path to a manifest file (default: `fixer.manifest.json`).
-- `--backup <path>` — path for the pre-action backup snapshot (default: `backup_state.json`).
-
-Example to inspect the redacted payload end-to-end:
-
-```powershell
-cargo run -- --mock --preview
-```
-
-Test the OEM revert scenario (verifying `fix_stuck: false`, post-apply `[U]ndo`, and the duplicate-action blocker):
-
-```powershell
-cargo run -- --mock-revert
-```
-
-At the pre-apply approval card, choose:
-- `A` to approve (writes `backup_state.json`, pauses the mock service, waits `2s`, verifies refresh rate).
-- `S` to skip (leaves environment unchanged and notifies the model).
-- `C` to cancel cleanly before modifying anything.
-
-After a `write_action` is applied and verified, choose:
-- `U` to undo / roll back via the manifest's `undo` tool (`resume_vendor_service` -> `ROLLED_BACK`).
-- `C` to continue (reaches `DONE` if the fix stuck, or triggers the duplicate-action blocker / `ESCALATED` in `--mock-revert`).
-
-### 2. Real API key mode (cloud LLM)
-
-No API keys are hardcoded. Set environment variables before running without `--mock`.
-
-**OpenAI-compatible endpoint (default):**
+### Quick Start (Groq Example — PowerShell)
 
 ```powershell
 $env:TROUBLESHOOTER_PROVIDER = "openai"
-$env:OPENAI_API_KEY = "your-api-key"
-# Optional overrides:
-# $env:TROUBLESHOOTER_MODEL = "gpt-4o-mini"
-# $env:TROUBLESHOOTER_API_URL = "https://api.openai.com/v1/chat/completions"
+$env:TROUBLESHOOTER_API_URL  = "https://api.groq.com/openai/v1/chat/completions"
+$env:TROUBLESHOOTER_MODEL    = "openai/gpt-oss-120b"
+$env:TROUBLESHOOTER_API_KEY  = "your-api-key-here"
 
-cargo run -- --preview
+cargo run -- --live-diagnose --preview
+
 ```
 
-**Gemini endpoint:**
+If no API key is configured, `--live-diagnose` exits `1` with a clear `missing API key` error without panicking.
 
-```powershell
-$env:TROUBLESHOOTER_PROVIDER = "gemini"
-$env:GEMINI_API_KEY = "your-gemini-api-key"
-# Optional override:
-# $env:TROUBLESHOOTER_MODEL = "gemini-2.5-flash"
+---
 
-cargo run -- --preview
+## MCP `stdio` Contract
+
+Start the sidecar with `ai-troubleshooter --mcp`. All protocol messages use newline-delimited JSON-RPC 2.0 on `stdin`/`stdout`; `[mcp:*]` logs are written exclusively to `stderr`.
+
+### Handshake
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"host-app","version":"0.1.0"},"capabilities":{}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+
 ```
 
-You can also use `TROUBLESHOOTER_API_KEY` for either provider.
+Returns `serverInfo: { "name": "ai-troubleshooter-sidecar", "version": "0.3.1" }` and `capabilities: { "tools": {} }`.
 
-## Running Tests
+### Exposed Tools
+
+| Tool | Mode | Notes |
+| --- | --- | --- |
+| `live_diagnose` | Read-only (synchronous) | Accepts optional `{ "mock": boolean }`. Runs `windows_probe` + two-pass `Redactor`, registers **no** `write_action` tools, does **not** touch `backup_state.json`, and returns immediately without `awaiting_approval`. |
+| `get_power_environment` | Read-only | Returns the Windows power/display/GPU snapshot. |
+| `probe_model` | Read-only | Checks model compatibility and caches `model_profile.json`. |
+| `pause_vendor_service` | Stateful / approval | Vendor service pause workflow (mock-safe). |
+| `resume_vendor_service` | Stateful / approval | Vendor service resume/revert workflow (mock-safe). |
+| `troubleshoot_start` | Stateful / approval | Starts a guided troubleshooting session. |
+| `troubleshoot_respond` | Stateful / approval | Resumes a paused session with user approval/input. |
+
+### Example `live_diagnose` Call
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"live_diagnose","arguments":{"mock":true}}}
+
+```
+
+Response payload (JSON string inside `result.content[0].text`):
+
+```json
+{
+  "confidence": "low | medium | high",
+  "summary": "Brief one-sentence overall assessment",
+  "likely_root_causes": [],
+  "safe_next_checks": ["..."],
+  "user_recommendations": ["..."],
+  "redaction_summary": {
+    "probe_pass": "No PII or secrets detected",
+    "outbound_check": "No PII or secrets detected",
+    "total_redacted": 0
+  }
+}
+
+```
+
+On probe or LLM failure, `tools/call` returns `isError: true` with a descriptive error message instead of crashing the `stdio` loop.
+
+---
+
+## Privacy & Redaction Guarantees
+
+Every outbound telemetry snapshot goes through a **two-pass `Redactor`** (`src/redactor.rs`) — once immediately after `windows_probe` and again on the serialized outbound request payload:
+
+* **Redacted:** Usernames (`<USER_1>`), hostnames (`<HOST_1>`), IPs (`<IP_1>`), emails (`<EMAIL_1>`), SIDs (`<SID_1>`), MAC addresses (`<MAC_1>`), serial numbers (`<SERIAL_1>`), generic `.env` secrets, and bearer/API tokens (`[REDACTED_SECRET]`).
+* **Preserved:** Windows hardware and PCI device IDs (e.g., `PCI\VEN_10DE&DEV_25A0...`, `PCI\VEN_8086&DEV_9A60...`), driver versions, refresh rates, and power event metadata.
+* **Count-only logging:** CLI and `[mcp:privacy]` logs report only detection counts and status—never raw secret values.
+* **Zero write tools in diagnose mode:** Both `--live-diagnose` and MCP `live_diagnose` send `tools: []` and never modify `backup_state.json`.
+
+---
+
+## Verification
+
+Run the read-only PowerShell smoke test (covers `cargo test --offline`, `cargo build --offline`, CLI `--live-diagnose --preview` or missing-key guard, and MCP `stdio` `live_diagnose` with `mock: true`):
 
 ```powershell
-cargo test
+powershell -ExecutionPolicy Bypass -File scripts/smoke-test.ps1
+
 ```
