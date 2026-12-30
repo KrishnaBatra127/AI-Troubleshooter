@@ -8,11 +8,14 @@ mod redactor;
 mod state_machine;
 mod windows_probe;
 
-use cli::{print_live_probe_report, print_model_probe_report, TerminalUi};
-use llm::{HttpLlmClient, HttpLlmConfig, LlmClient, MockLlmClient};
+use cli::{
+    print_live_diagnose_report, print_live_probe_report, print_model_probe_report, TerminalUi,
+};
+use llm::{HttpLlmClient, HttpLlmConfig, LlmClient, LlmRequest, MockLlmClient, Observation};
 use manifest::Manifest;
 use mock_tools::MockEnvironment;
-use redactor::Redactor;
+use redactor::{RedactionSummary, Redactor};
+use serde_json::Value;
 use state_machine::{Harness, State};
 use std::env;
 use std::path::PathBuf;
@@ -23,6 +26,7 @@ struct CliArgs {
     mock_revert: bool,
     mcp: bool,
     live_probe: bool,
+    live_diagnose: bool,
     probe_model: bool,
     retest_model: bool,
     manifest_path: PathBuf,
@@ -38,6 +42,7 @@ fn parse_args() -> Result<CliArgs, String> {
         mock_revert: false,
         mcp: false,
         live_probe: false,
+        live_diagnose: false,
         probe_model: false,
         retest_model: false,
         manifest_path: PathBuf::from("fixer.manifest.json"),
@@ -57,6 +62,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--mcp" => args.mcp = true,
             "--live-probe" => args.live_probe = true,
+            "--live-diagnose" => args.live_diagnose = true,
             "--probe-model" => args.probe_model = true,
             "--retest-model" => {
                 args.probe_model = true;
@@ -96,6 +102,7 @@ USAGE:
 OPTIONS:
   --mcp               Run MCP JSON-RPC 2.0 server over stdin/stdout (logs go to stderr)
   --live-probe        Run real non-Admin Windows power probe, redact, print JSON, and exit
+  --live-diagnose     Run real read-only probe, redact, ask LLM for diagnosis (no write actions)
   --probe-model       Run cached one-time synthetic probe for configured LLM and exit
   --retest-model      Force a fresh one-time synthetic model probe (updates model_profile.json)
   --mock              Use offline MockLlmClient (no API key or credits needed)
@@ -163,6 +170,10 @@ fn main() -> ExitCode {
         let (sanitized, summary) = redactor.redact_json(&raw);
         print_live_probe_report(&summary, &sanitized);
         return ExitCode::SUCCESS;
+    }
+
+    if args.live_diagnose {
+        return run_live_diagnose(args.preview);
     }
 
     if args.probe_model {
@@ -258,5 +269,173 @@ fn main() -> ExitCode {
         State::Done => ExitCode::SUCCESS,
         State::RolledBack | State::Escalated => ExitCode::from(2),
         _ => ExitCode::from(1),
+    }
+}
+
+fn live_diagnose_system_prompt() -> String {
+    r#"You are a read-only desktop hardware/power troubleshooting assistant.
+You have NO tools and NO write actions available. Do NOT ask to execute commands directly.
+All PII and secrets in the telemetry have been redacted with placeholders like <USER_1>, <HOST_1>, <IP_1>, <EMAIL_1>, <SID_1>, <MAC_1>, <SERIAL_1>, and [REDACTED_SECRET].
+Analyze ONLY the provided telemetry snapshot and respond with EXACTLY ONE valid JSON object (no markdown fences, no extra prose) matching:
+{
+  "confidence": "low | medium | high",
+  "summary": "Brief one-sentence overall assessment",
+  "likely_root_causes": ["Root cause(s) grounded strictly in the provided telemetry"],
+  "safe_next_checks": ["Safe read-only checks the user can perform"],
+  "user_recommendations": ["Clear user-facing recommendations"]
+}"#
+    .to_string()
+}
+
+/// Builds a strictly read-only outbound `LlmRequest` (no `write_action` tools)
+/// and runs two redaction passes (initial sanitize + outbound double-check).
+fn build_live_diagnose_request(
+    raw: &Value,
+    redactor: &mut Redactor,
+) -> (LlmRequest, RedactionSummary, RedactionSummary) {
+    let (sanitized, first_summary) = redactor.redact_json(raw);
+    let (double_checked, outbound_summary) = redactor.redact_json(&sanitized);
+
+    let request = LlmRequest {
+        app_name: "Laptop Power Switcher".to_string(),
+        step: 1,
+        max_steps: 1,
+        system_instructions: live_diagnose_system_prompt(),
+        tools: Vec::new(),
+        observations: vec![Observation {
+            step: 0,
+            kind: "live_probe_snapshot".to_string(),
+            tool_name: Some("get_power_environment".to_string()),
+            payload: double_checked,
+        }],
+    };
+
+    (request, first_summary, outbound_summary)
+}
+
+fn run_live_diagnose(preview: bool) -> ExitCode {
+    println!("============================================================");
+    println!("AI Troubleshooter Sidecar Prototype");
+    println!("Mode:           LIVE DIAGNOSE (read-only, no write actions)");
+    println!("============================================================");
+
+    let config = match HttpLlmConfig::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return ExitCode::from(1);
+        }
+    };
+
+    let cache_path = PathBuf::from("model_profile.json");
+    if let Some(profile) = model_probe::load_cached_profile(&config, &cache_path) {
+        println!(
+            "  Cached profile: {} / {} (ok={}, valid_json={}, recommended_max_tokens={:?})",
+            profile.provider,
+            profile.model,
+            profile.ok,
+            profile.valid_json,
+            profile.recommended_max_tokens
+        );
+    }
+
+    // Step 1: Real non-Admin read-only Windows probe.
+    let raw = match windows_probe::run_get_power_environment() {
+        Ok(data) => data,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return ExitCode::from(1);
+        }
+    };
+
+    // Steps 2 & 3: Redact raw probe output and double-check outbound payload.
+    let mut redactor = Redactor::new();
+    let (request, probe_summary, outbound_summary) = build_live_diagnose_request(&raw, &mut redactor);
+    println!(
+        "  Privacy (live probe output):       {}",
+        probe_summary.format_summary()
+    );
+    println!(
+        "  Privacy (outbound payload check):  {}",
+        outbound_summary.format_summary()
+    );
+
+    if preview {
+        println!("  ┌─ Sanitized Outbound Payload ───────────────────────────────");
+        match serde_json::to_string_pretty(&request) {
+            Ok(pretty) => {
+                for line in pretty.lines() {
+                    println!("  │ {}", line);
+                }
+            }
+            Err(e) => println!("  │ (failed to serialize payload: {})", e),
+        }
+        println!("  └────────────────────────────────────────────────────────────");
+    }
+
+    // Step 4: Call configured LLM client (read-only, no tools registered).
+    let model_name = config.model.clone();
+    let provider_name = config.provider.as_str().to_string();
+    let client = HttpLlmClient::new(config);
+    let completion = match client.complete_raw(&request) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return ExitCode::from(1);
+        }
+    };
+
+    // Step 5: Print diagnosis clearly and exit.
+    print_live_diagnose_report(
+        &model_name,
+        &provider_name,
+        &completion.text,
+        completion.usage.prompt_tokens,
+        completion.usage.completion_tokens,
+        completion.usage.reasoning_tokens,
+    );
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn live_diagnose_payload_redacts_secrets_and_has_no_write_actions() {
+        let raw = json!({
+            "power_source": "Battery",
+            "current_refresh_rate_hz": 165,
+            "hostname": "LAPTOP-ASUS4060",
+            "config_path": "C:\\Users\\arjun\\AppData\\Local\\LaptopPowerSwitcher\\state.json",
+            "local_ip": "192.168.1.42",
+            "note": "GROQ_KEY=gsk_super_secret_12345",
+            "gpus": [{
+                "name": "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+                "driver_version": "32.0.16.2140",
+                "pnp_device_id": "PCI\\VEN_10DE&DEV_25A0&SUBSYS_13EC1043",
+                "current_refresh_rate_hz": 165
+            }]
+        });
+
+        let mut redactor = Redactor::new();
+        let (req, first, second) = build_live_diagnose_request(&raw, &mut redactor);
+
+        assert!(first.total() > 0);
+        assert_eq!(second.total(), 0);
+        assert!(req.tools.is_empty());
+
+        let serialized = serde_json::to_string(&req).unwrap();
+        assert!(!serialized.contains("arjun"));
+        assert!(!serialized.contains("LAPTOP-ASUS4060"));
+        assert!(!serialized.contains("192.168.1.42"));
+        assert!(!serialized.contains("gsk_super_secret_12345"));
+        assert!(!serialized.contains("\"write_action\""));
+        assert!(serialized.contains("PCI\\\\VEN_10DE&DEV_25A0&SUBSYS_13EC1043"));
+        assert!(req.system_instructions.to_ascii_lowercase().contains("json"));
+        assert!(req.system_instructions.contains("likely_root_causes"));
+        assert!(req.system_instructions.contains("confidence"));
+        assert!(req.system_instructions.contains("safe_next_checks"));
     }
 }

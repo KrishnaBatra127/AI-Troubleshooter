@@ -46,6 +46,67 @@ pub fn print_model_probe_report(profile: &ModelProfile, cache_path: &Path, from_
     println!("  Tested at (unix):       {}", profile.tested_at);
 }
 
+pub fn print_live_diagnose_report(
+    model: &str,
+    provider: &str,
+    diagnosis_raw: &str,
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
+    reasoning_tokens: Option<u32>,
+) {
+    println!("\n[LIVE_DIAGNOSE] Read-only AI diagnosis ({} / {})", provider, model);
+    println!("  (No write actions registered or executed; backup_state.json untouched.)");
+    if prompt_tokens.is_some() || completion_tokens.is_some() || reasoning_tokens.is_some() {
+        let fmt_opt = |v: Option<u32>| v.map(|n| n.to_string()).unwrap_or_else(|| "n/a".into());
+        println!(
+            "  Tokens: prompt={} completion={} reasoning={}",
+            fmt_opt(prompt_tokens),
+            fmt_opt(completion_tokens),
+            fmt_opt(reasoning_tokens)
+        );
+    }
+
+    println!("  ┌─ Diagnosis ────────────────────────────────────────────────");
+    let cleaned = crate::llm::strip_markdown_fences(diagnosis_raw);
+    if let Ok(parsed) = serde_json::from_str::<Value>(cleaned) {
+        if let Some(conf) = parsed.get("confidence").and_then(Value::as_str) {
+            println!("  │ Confidence: {}", conf);
+        }
+        if let Some(summary) = parsed.get("summary").and_then(Value::as_str) {
+            println!("  │ Summary:    {}", summary);
+        }
+        if let Some(causes) = parsed.get("likely_root_causes").and_then(Value::as_array) {
+            println!("  │ Likely root cause(s):");
+            for c in causes {
+                if let Some(s) = c.as_str() {
+                    println!("  │   - {}", s);
+                }
+            }
+        }
+        if let Some(checks) = parsed.get("safe_next_checks").and_then(Value::as_array) {
+            println!("  │ Safe next read-only checks:");
+            for c in checks {
+                if let Some(s) = c.as_str() {
+                    println!("  │   - {}", s);
+                }
+            }
+        }
+        if let Some(recs) = parsed.get("user_recommendations").and_then(Value::as_array) {
+            println!("  │ User-facing recommendations:");
+            for r in recs {
+                if let Some(s) = r.as_str() {
+                    println!("  │   - {}", s);
+                }
+            }
+        }
+    } else {
+        for line in cleaned.lines() {
+            println!("  │ {}", line);
+        }
+    }
+    println!("  └────────────────────────────────────────────────────────────");
+}
+
 pub fn print_live_probe_report(summary: &RedactionSummary, sanitized: &Value) {
     println!("\n[LIVE_PROBE] Read-only Windows power diagnostics (non-Admin)");
     println!(
