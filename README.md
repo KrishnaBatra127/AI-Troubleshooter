@@ -1,4 +1,4 @@
-﻿```markdown
+```markdown
 # AI Troubleshooter Sidecar
 
 A local, read-only-first Rust troubleshooting sidecar for Windows power and GPU telemetry, exposed via CLI and an MCP (`stdio`) JSON-RPC 2.0 bridge.
@@ -27,28 +27,53 @@ A local, read-only-first Rust troubleshooting sidecar for Windows power and GPU 
 
 ---
 
-## Environment Variables
+## Environment Variables & Local `.env`
+
+On startup (before reading LLM configuration in CLI `--live-diagnose`, `--probe-model`, `--retest-model`, cloud HTTP mode, and MCP `live_diagnose` / `probe_model` / `troubleshoot_start`), the sidecar automatically checks for a `.env` file in the current working directory.
+
+- **Precedence:** Existing process environment variables always override `.env` (already-set keys are never overwritten).
+- **Parsing:** Simple `KEY=VALUE` lines; blank lines and `#` comments are skipped, whitespace is trimmed, and optional matching single/double quotes are stripped.
+- **Privacy:** `.env` values and API keys are never logged or printed to `stdout` or `stderr`.
+- **Git safety:** `.env` is already listed in `.gitignore`.
 
 | Variable | Required | Default | Purpose |
 | :--- | :--- | :--- | :--- |
-| `TROUBLESHOOTER_PROVIDER` | No | `openai` | `openai` (OpenAI-compatible) or `gemini`. |
-| `TROUBLESHOOTER_API_KEY` | Yes (live) | — | Primary API key. Falls back to `OPENAI_API_KEY` or `GEMINI_API_KEY` depending on provider. |
-| `TROUBLESHOOTER_API_URL` | No | Provider default | Endpoint override for OpenAI-compatible gateways (e.g., Groq or Ollama). |
-| `TROUBLESHOOTER_MODEL` | No | Provider default | Model name override (e.g., `openai/gpt-oss-120b` on Groq). |
+| `TROUBLESHOOTER_PROVIDER` | No | `openai` | Provider preset: `groq`, `openai`, `ollama`, or `gemini`. |
+| `TROUBLESHOOTER_API_KEY` | Yes (except `ollama`) | — | Primary API key (provider-specific fallbacks listed below). |
+| `TROUBLESHOOTER_API_URL` | No | Preset default | Explicit endpoint override (takes precedence over presets). |
+| `TROUBLESHOOTER_MODEL` | No | Preset default | Explicit model ID override (takes precedence over presets). |
 
-### Quick Start (Groq Example — PowerShell)
+### Provider Presets
+
+| Preset (`TROUBLESHOOTER_PROVIDER`) | Default URL | Default Model | API Key Fallback Order |
+| :--- | :--- | :--- | :--- |
+| `groq` | `https://api.groq.com/openai/v1/chat/completions` | `openai/gpt-oss-120b` | `GROQ_API_KEY` -> `TROUBLESHOOTER_API_KEY` -> `OPENAI_API_KEY` |
+| `openai` *(default)* | `https://api.openai.com/v1/chat/completions` | `gpt-4o-mini` | `TROUBLESHOOTER_API_KEY` -> `OPENAI_API_KEY` |
+| `ollama` *(local)* | `http://localhost:11434/v1/chat/completions` | `llama3.2` | Optional (no API key required; omits `Authorization` header if unset) |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent` | `gemini-2.5-flash` | `TROUBLESHOOTER_API_KEY` -> `GEMINI_API_KEY` |
+
+### Quick Start (Recommended: `.env` File)
+
+1. Copy `.env.example` to `.env`:
 
 ```powershell
-$env:TROUBLESHOOTER_PROVIDER = "openai"
-$env:TROUBLESHOOTER_API_URL  = "https://api.groq.com/openai/v1/chat/completions"
-$env:TROUBLESHOOTER_MODEL    = "openai/gpt-oss-120b"
-$env:TROUBLESHOOTER_API_KEY  = "your-api-key-here"
-
-cargo run -- --live-diagnose --preview
-
+Copy-Item .env.example .env
 ```
 
-If no API key is configured, `--live-diagnose` exits `1` with a clear `missing API key` error without panicking.
+2. Uncomment one provider preset in `.env` and fill in your key (for example, `groq`):
+
+```env
+TROUBLESHOOTER_PROVIDER=groq
+GROQ_API_KEY=your-groq-api-key-here
+```
+
+3. Run the read-only diagnosis:
+
+```powershell
+cargo run -- --live-diagnose --preview
+```
+
+If no API key is configured for a cloud provider, `--live-diagnose` exits `1` with a clear `missing API key` error without panicking.
 
 ---
 

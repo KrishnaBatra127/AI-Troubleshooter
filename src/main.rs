@@ -113,11 +113,11 @@ OPTIONS:
   --auto-approve      Automatically approve proposed write actions (for smoke tests)
   -h, --help          Show this help text
 
-ENVIRONMENT VARIABLES (when not using --mock):
-  TROUBLESHOOTER_PROVIDER  openai (default) or gemini
-  TROUBLESHOOTER_API_KEY   API key (or OPENAI_API_KEY / GEMINI_API_KEY)
-  TROUBLESHOOTER_MODEL     Optional model name override
-  TROUBLESHOOTER_API_URL   Optional endpoint override (OpenAI-compatible/Ollama)
+ENVIRONMENT VARIABLES (optional local .env file loaded without overriding existing env vars):
+  TROUBLESHOOTER_PROVIDER  groq, openai (default), ollama, or gemini
+  TROUBLESHOOTER_API_KEY   API key (fallbacks: GROQ_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY)
+  TROUBLESHOOTER_MODEL     Optional model name override over provider preset
+  TROUBLESHOOTER_API_URL   Optional endpoint override over provider preset
 "#
     );
 }
@@ -135,6 +135,9 @@ fn main() -> ExitCode {
         print_usage();
         return ExitCode::SUCCESS;
     }
+
+    // Load optional local `.env` before reading any LLM config (never overrides existing env vars).
+    llm::load_dotenv();
 
     if args.mcp {
         let manifest = match Manifest::load_from_path(&args.manifest_path) {

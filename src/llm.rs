@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
 use std::fmt;
+use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
@@ -241,69 +243,147 @@ pub struct HttpLlmConfig {
     api_key: String,
 }
 
+/// Load optional `.env` key=value pairs from the current working directory without
+/// overwriting environment variables that are already set in the process environment.
+/// Never logs or prints file contents or values.
+pub fn load_dotenv() {
+    load_dotenv_from_path(Path::new(".env"));
+}
+
+fn load_dotenv_from_path(path: &Path) {
+    let Ok(content) = fs::read_to_string(path) else {
+        return;
+    };
+    for (key, value) in parse_dotenv(&content) {
+        if env::var_os(&key).is_none() {
+            env::set_var(&key, &value);
+        }
+    }
+}
+
+fn parse_dotenv(content: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key.is_empty() || key.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let val = strip_surrounding_quotes(raw_val.trim());
+        pairs.push((key.to_string(), val.to_string()));
+    }
+    pairs
+}
+
+fn strip_surrounding_quotes(s: &str) -> &str {
+    if s.len() >= 2 {
+        if let Some(inner) = s.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+            return inner;
+        }
+        if let Some(inner) = s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+            return inner;
+        }
+    }
+    s
+}
+
 impl HttpLlmConfig {
     /// Load configuration purely from environment variables (no hardcoded keys).
     ///
     /// Env vars:
-    /// - `TROUBLESHOOTER_PROVIDER`: `openai` (default) or `gemini`
-    /// - `TROUBLESHOOTER_API_KEY` (falls back to `OPENAI_API_KEY` or `GEMINI_API_KEY`)
-    /// - `TROUBLESHOOTER_MODEL` (optional override)
-    /// - `TROUBLESHOOTER_API_URL` (optional override for OpenAI-compatible gateways/Ollama)
+    /// - `TROUBLESHOOTER_PROVIDER`: `groq`, `openai` (default), `ollama`, or `gemini`
+    /// - `TROUBLESHOOTER_API_KEY` (or provider fallback: `GROQ_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY`)
+    /// - `TROUBLESHOOTER_MODEL` (optional override over provider preset)
+    /// - `TROUBLESHOOTER_API_URL` (optional override over provider preset)
     pub fn from_env() -> Result<Self, LlmError> {
-        let provider_raw = env::var("TROUBLESHOOTER_PROVIDER")
-            .unwrap_or_else(|_| "openai".to_string())
+        Self::from_lookup(|key| env::var(key).ok())
+    }
+
+    fn from_lookup<F>(get_var: F) -> Result<Self, LlmError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let non_empty = |key: &str| get_var(key).filter(|v| !v.trim().is_empty());
+
+        let provider_raw = non_empty("TROUBLESHOOTER_PROVIDER")
+            .unwrap_or_else(|| "openai".to_string())
             .to_ascii_lowercase();
 
-        let provider = match provider_raw.as_str() {
-            "openai" | "openai-compatible" | "openai_compatible" => Provider::OpenAiCompatible,
-            "gemini" => Provider::Gemini,
+        let (provider, default_model, default_url, api_key) = match provider_raw.as_str() {
+            "groq" => {
+                let key = non_empty("GROQ_API_KEY")
+                    .or_else(|| non_empty("TROUBLESHOOTER_API_KEY"))
+                    .or_else(|| non_empty("OPENAI_API_KEY"))
+                    .ok_or_else(|| {
+                        LlmError(
+                            "missing API key: set GROQ_API_KEY, TROUBLESHOOTER_API_KEY, or OPENAI_API_KEY (or run with --mock)".into(),
+                        )
+                    })?;
+                (
+                    Provider::OpenAiCompatible,
+                    "openai/gpt-oss-120b".to_string(),
+                    "https://api.groq.com/openai/v1/chat/completions".to_string(),
+                    key,
+                )
+            }
+            "openai" | "openai-compatible" | "openai_compatible" => {
+                let key = non_empty("TROUBLESHOOTER_API_KEY")
+                    .or_else(|| non_empty("OPENAI_API_KEY"))
+                    .ok_or_else(|| {
+                        LlmError(
+                            "missing API key: set TROUBLESHOOTER_API_KEY or OPENAI_API_KEY (or run with --mock)".into(),
+                        )
+                    })?;
+                (
+                    Provider::OpenAiCompatible,
+                    "gpt-4o-mini".to_string(),
+                    "https://api.openai.com/v1/chat/completions".to_string(),
+                    key,
+                )
+            }
+            "ollama" => {
+                let key = non_empty("TROUBLESHOOTER_API_KEY")
+                    .or_else(|| non_empty("OPENAI_API_KEY"))
+                    .unwrap_or_default();
+                (
+                    Provider::OpenAiCompatible,
+                    "llama3.2".to_string(),
+                    "http://localhost:11434/v1/chat/completions".to_string(),
+                    key,
+                )
+            }
+            "gemini" => {
+                let key = non_empty("TROUBLESHOOTER_API_KEY")
+                    .or_else(|| non_empty("GEMINI_API_KEY"))
+                    .ok_or_else(|| {
+                        LlmError(
+                            "missing API key: set TROUBLESHOOTER_API_KEY or GEMINI_API_KEY (or run with --mock)".into(),
+                        )
+                    })?;
+                let model = non_empty("TROUBLESHOOTER_MODEL")
+                    .unwrap_or_else(|| "gemini-2.5-flash".to_string());
+                let url = format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+                    model
+                );
+                (Provider::Gemini, model, url, key)
+            }
             other => {
                 return Err(LlmError(format!(
-                    "unsupported TROUBLESHOOTER_PROVIDER '{}' (expected 'openai' or 'gemini')",
+                    "unsupported TROUBLESHOOTER_PROVIDER '{}' (expected 'groq', 'openai', 'ollama', or 'gemini')",
                     other
                 )));
             }
         };
 
-        let api_key = env::var("TROUBLESHOOTER_API_KEY")
-            .ok()
-            .filter(|k| !k.trim().is_empty())
-            .or_else(|| match provider {
-                Provider::OpenAiCompatible => env::var("OPENAI_API_KEY").ok(),
-                Provider::Gemini => env::var("GEMINI_API_KEY").ok(),
-            })
-            .filter(|k| !k.trim().is_empty())
-            .ok_or_else(|| {
-                let fallback = match provider {
-                    Provider::OpenAiCompatible => "OPENAI_API_KEY",
-                    Provider::Gemini => "GEMINI_API_KEY",
-                };
-                LlmError(format!(
-                    "missing API key: set TROUBLESHOOTER_API_KEY or {} (or run with --mock)",
-                    fallback
-                ))
-            })?;
-
-        let model = env::var("TROUBLESHOOTER_MODEL")
-            .ok()
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| match provider {
-                Provider::OpenAiCompatible => "gpt-4o-mini".to_string(),
-                Provider::Gemini => "gemini-2.5-flash".to_string(),
-            });
-
-        let api_url = env::var("TROUBLESHOOTER_API_URL")
-            .ok()
-            .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| match provider {
-                Provider::OpenAiCompatible => {
-                    "https://api.openai.com/v1/chat/completions".to_string()
-                }
-                Provider::Gemini => format!(
-                    "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
-                    model
-                ),
-            });
+        let model = non_empty("TROUBLESHOOTER_MODEL").unwrap_or(default_model);
+        let api_url = non_empty("TROUBLESHOOTER_API_URL").unwrap_or(default_url);
 
         Ok(Self {
             provider,
@@ -341,18 +421,19 @@ impl HttpLlmClient {
     fn call_openai(&self, request: &LlmRequest) -> Result<RawCompletion, LlmError> {
         let body = build_openai_payload(&self.config.model, request)?;
 
-        let resp = self
+        let mut req = self
             .agent
             .post(&self.config.api_url)
-            .set("Authorization", &format!("Bearer {}", self.config.api_key))
-            .set("Content-Type", "application/json")
-            .send_json(body)
-            .map_err(|e| {
-                LlmError(format!(
-                    "OpenAI-compatible request failed: {}",
-                    sanitize_ureq_err(e, &self.config.api_key)
-                ))
-            })?;
+            .set("Content-Type", "application/json");
+        if !self.config.api_key.is_empty() {
+            req = req.set("Authorization", &format!("Bearer {}", self.config.api_key));
+        }
+        let resp = req.send_json(body).map_err(|e| {
+            LlmError(format!(
+                "OpenAI-compatible request failed: {}",
+                sanitize_ureq_err(e, &self.config.api_key)
+            ))
+        })?;
 
         let json: Value = resp
             .into_json()
@@ -685,5 +766,128 @@ mod tests {
 
         let user = payload["messages"][1]["content"].as_str().unwrap();
         assert!(!user.contains("system_instructions"));
+    }
+
+    #[test]
+    fn dotenv_parser_skips_comments_blanks_and_strips_quotes() {
+        let sample = r#"
+        # comment line
+
+        GROQ_API_KEY = "gsk_quoted_123"
+        OPENAI_API_KEY='sk_single_456'
+        TROUBLESHOOTER_PROVIDER=groq
+        INVALID LINE WITHOUT EQUALS
+        EMPTY_KEY =
+        "#;
+        let parsed = parse_dotenv(sample);
+        assert_eq!(
+            parsed,
+            vec![
+                ("GROQ_API_KEY".to_string(), "gsk_quoted_123".to_string()),
+                ("OPENAI_API_KEY".to_string(), "sk_single_456".to_string()),
+                ("TROUBLESHOOTER_PROVIDER".to_string(), "groq".to_string()),
+                ("EMPTY_KEY".to_string(), "".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn dotenv_does_not_overwrite_existing_env_var() {
+        let existing_key = "AI_TROUBLESHOOTER_TEST_DOTENV_EXISTING";
+        let fresh_key = "AI_TROUBLESHOOTER_TEST_DOTENV_FRESH";
+        env::set_var(existing_key, "from_process");
+        env::remove_var(fresh_key);
+
+        let temp_path = env::temp_dir().join("ai_troubleshooter_dotenv_test.env");
+        fs::write(
+            &temp_path,
+            format!(
+                "# sample\n{} = \"from_file\"\n{} = 'loaded_value'\n",
+                existing_key, fresh_key
+            ),
+        )
+        .unwrap();
+
+        load_dotenv_from_path(&temp_path);
+
+        assert_eq!(env::var(existing_key).ok().as_deref(), Some("from_process"));
+        assert_eq!(env::var(fresh_key).ok().as_deref(), Some("loaded_value"));
+
+        env::remove_var(existing_key);
+        env::remove_var(fresh_key);
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn provider_presets_and_overrides_work() {
+        let map_lookup = |pairs: &[(&str, &str)]| {
+            let owned: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |key: &str| {
+                owned
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            }
+        };
+
+        // Groq preset + key precedence (GROQ_API_KEY -> TROUBLESHOOTER_API_KEY -> OPENAI_API_KEY)
+        let groq = HttpLlmConfig::from_lookup(map_lookup(&[
+            ("TROUBLESHOOTER_PROVIDER", "groq"),
+            ("GROQ_API_KEY", "gsk_first"),
+            ("TROUBLESHOOTER_API_KEY", "ts_second"),
+            ("OPENAI_API_KEY", "oai_third"),
+        ]))
+        .unwrap();
+        assert_eq!(groq.provider, Provider::OpenAiCompatible);
+        assert_eq!(groq.api_url, "https://api.groq.com/openai/v1/chat/completions");
+        assert_eq!(groq.model, "openai/gpt-oss-120b");
+        assert_eq!(groq.api_key, "gsk_first");
+
+        // Explicit overrides take precedence over preset defaults.
+        let groq_override = HttpLlmConfig::from_lookup(map_lookup(&[
+            ("TROUBLESHOOTER_PROVIDER", "groq"),
+            ("OPENAI_API_KEY", "oai_fallback"),
+            ("TROUBLESHOOTER_MODEL", "llama-3.3-70b-versatile"),
+            ("TROUBLESHOOTER_API_URL", "https://proxy.example.com/v1/chat/completions"),
+        ]))
+        .unwrap();
+        assert_eq!(groq_override.api_key, "oai_fallback");
+        assert_eq!(groq_override.model, "llama-3.3-70b-versatile");
+        assert_eq!(
+            groq_override.api_url,
+            "https://proxy.example.com/v1/chat/completions"
+        );
+
+        // OpenAI default preset
+        let openai = HttpLlmConfig::from_lookup(map_lookup(&[("OPENAI_API_KEY", "sk_test")]))
+            .unwrap();
+        assert_eq!(openai.provider, Provider::OpenAiCompatible);
+        assert_eq!(openai.api_url, "https://api.openai.com/v1/chat/completions");
+        assert_eq!(openai.model, "gpt-4o-mini");
+
+        // Ollama local preset requires no API key
+        let ollama =
+            HttpLlmConfig::from_lookup(map_lookup(&[("TROUBLESHOOTER_PROVIDER", "ollama")]))
+                .unwrap();
+        assert_eq!(ollama.provider, Provider::OpenAiCompatible);
+        assert_eq!(ollama.api_url, "http://localhost:11434/v1/chat/completions");
+        assert_eq!(ollama.model, "llama3.2");
+        assert!(ollama.api_key.is_empty());
+
+        // Gemini preset unchanged
+        let gemini = HttpLlmConfig::from_lookup(map_lookup(&[
+            ("TROUBLESHOOTER_PROVIDER", "gemini"),
+            ("GEMINI_API_KEY", "AIza_test"),
+        ]))
+        .unwrap();
+        assert_eq!(gemini.provider, Provider::Gemini);
+        assert_eq!(gemini.model, "gemini-2.5-flash");
+        assert_eq!(
+            gemini.api_url,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        );
     }
 }
