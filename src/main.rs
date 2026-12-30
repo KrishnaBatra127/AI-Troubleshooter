@@ -291,7 +291,7 @@ Respond with EXACTLY ONE valid JSON object (no markdown fences, no extra prose) 
 }
 /// Builds a strictly read-only outbound `LlmRequest` (no `write_action` tools)
 /// and runs two redaction passes (initial sanitize + outbound double-check).
-fn build_live_diagnose_request(
+pub(crate) fn build_live_diagnose_request(
     raw: &Value,
     redactor: &mut Redactor,
 ) -> (LlmRequest, RedactionSummary, RedactionSummary) {

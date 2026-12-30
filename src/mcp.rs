@@ -1,4 +1,7 @@
-use crate::llm::{HttpLlmClient, HttpLlmConfig, LlmClient, LlmDecision, LlmRequest, MockLlmClient, Observation};
+use crate::llm::{
+    strip_markdown_fences, HttpLlmClient, HttpLlmConfig, LlmClient, LlmDecision, LlmRequest,
+    MockLlmClient, Observation,
+};
 use crate::manifest::{Manifest, ToolSpec, ToolType, UndoStrategy};
 use crate::mock_tools::MockEnvironment;
 use crate::model_probe;
@@ -287,6 +290,21 @@ impl McpServer {
             }
         }));
 
+        tools.push(json!({
+            "name": "live_diagnose",
+            "description": "Runs the real non-Admin Windows power probe, redacts sensitive data, and returns a strictly read-only AI diagnosis (no write actions, no approval prompt, backup_state.json untouched).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mock": {
+                        "type": "boolean",
+                        "description": "Use a synthetic offline read-only diagnosis instead of calling a cloud LLM."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }));
+
         jsonrpc_result(id, json!({ "tools": tools }))
     }
 
@@ -313,6 +331,7 @@ impl McpServer {
 
         match name {
             "get_power_environment" => self.call_get_power_environment(id),
+            "live_diagnose" => self.call_live_diagnose(id, &arguments),
             "troubleshoot_start" => self.call_troubleshoot_start(id, &arguments),
             "troubleshoot_respond" => self.call_troubleshoot_respond(id, &arguments),
             "probe_model" => self.call_probe_model(id, &arguments),
@@ -337,6 +356,29 @@ impl McpServer {
             }
             Err(err) => {
                 eprintln!("[mcp:error] get_power_environment failed: {}", err);
+                mcp_raw_text_result(id, err, true)
+            }
+        }
+    }
+
+    fn call_live_diagnose(&self, id: Value, arguments: &Value) -> Value {
+        let use_mock = arguments
+            .get("mock")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let raw = match windows_probe::run_get_power_environment() {
+            Ok(data) => data,
+            Err(err) => {
+                eprintln!("[mcp:error] live_diagnose probe failed: {}", err);
+                return mcp_raw_text_result(id, err, true);
+            }
+        };
+
+        match execute_live_diagnose(&raw, use_mock) {
+            Ok((diagnosis, _request)) => mcp_text_result(id, &diagnosis, false),
+            Err(err) => {
+                eprintln!("[mcp:error] live_diagnose failed: {}", err);
                 mcp_raw_text_result(id, err, true)
             }
         }
@@ -968,6 +1010,122 @@ pub fn run_stdio_server(
     server.serve(stdin.lock(), &mut out_lock)
 }
 
+fn execute_live_diagnose(raw: &Value, use_mock: bool) -> Result<(Value, LlmRequest), String> {
+    let mut redactor = Redactor::new();
+    let (request, probe_summary, outbound_summary) =
+        crate::build_live_diagnose_request(raw, &mut redactor);
+
+    eprintln!(
+        "[mcp:privacy] (live_diagnose probe): {}",
+        probe_summary.format_summary()
+    );
+    eprintln!(
+        "[mcp:privacy] (live_diagnose outbound check): {}",
+        outbound_summary.format_summary()
+    );
+
+    let redaction_summary = json!({
+        "probe_pass": probe_summary.format_summary(),
+        "outbound_check": outbound_summary.format_summary(),
+        "total_redacted": probe_summary.total() + outbound_summary.total()
+    });
+
+    if use_mock {
+        let snapshot = request
+            .observations
+            .first()
+            .map(|o| &o.payload)
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let power_source = snapshot
+            .get("power_source")
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown");
+        let hz = snapshot
+            .get("current_refresh_rate_hz")
+            .and_then(Value::as_u64)
+            .map(|v| format!("{}Hz", v))
+            .unwrap_or_else(|| "unknown".to_string());
+        let running_services: Vec<&str> = snapshot
+            .get("vendor_services")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|s| s.get("status").and_then(Value::as_str) == Some("Running"))
+                    .filter_map(|s| s.get("name").and_then(Value::as_str))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let root_cause = if running_services.is_empty() {
+            format!(
+                "System is on {} at {}; no allowlisted OEM power services are currently running.",
+                power_source, hz
+            )
+        } else {
+            format!(
+                "System is on {} at {} with OEM service(s) running: {}.",
+                power_source,
+                hz,
+                running_services.join(", ")
+            )
+        };
+
+        let diagnosis = json!({
+            "confidence": "medium",
+            "summary": format!("Offline mock read-only diagnosis ({} at {}).", power_source, hz),
+            "likely_root_causes": [root_cause],
+            "safe_next_checks": [
+                "Inspect display refresh rate in Windows Settings > Display > Advanced display.",
+                "Verify vendor power utility settings while switching between AC and Battery."
+            ],
+            "user_recommendations": [
+                "Compare refresh rate behavior on AC vs. Battery before changing any vendor services."
+            ],
+            "redaction_summary": redaction_summary
+        });
+        return Ok((diagnosis, request));
+    }
+
+    let config = HttpLlmConfig::from_env().map_err(|e| e.to_string())?;
+    let client = HttpLlmClient::new(config);
+    let completion = client.complete_raw(&request).map_err(|e| e.to_string())?;
+    let cleaned = strip_markdown_fences(&completion.text);
+
+    let diagnosis = if let Ok(parsed) = serde_json::from_str::<Value>(cleaned) {
+        if parsed.is_object() {
+            json!({
+                "confidence": parsed.get("confidence").cloned().unwrap_or_else(|| json!("unknown")),
+                "summary": parsed.get("summary").cloned().unwrap_or_else(|| json!("")),
+                "likely_root_causes": parsed.get("likely_root_causes").cloned().unwrap_or_else(|| json!([])),
+                "safe_next_checks": parsed.get("safe_next_checks").cloned().unwrap_or_else(|| json!([])),
+                "user_recommendations": parsed.get("user_recommendations").cloned().unwrap_or_else(|| json!([])),
+                "redaction_summary": redaction_summary
+            })
+        } else {
+            json!({
+                "confidence": "unknown",
+                "summary": cleaned,
+                "likely_root_causes": [],
+                "safe_next_checks": [],
+                "user_recommendations": [],
+                "redaction_summary": redaction_summary
+            })
+        }
+    } else {
+        json!({
+            "confidence": "unknown",
+            "summary": cleaned,
+            "likely_root_causes": [],
+            "safe_next_checks": [],
+            "user_recommendations": [],
+            "redaction_summary": redaction_summary
+        })
+    };
+
+    Ok((diagnosis, request))
+}
+
 fn attach_verification(mut payload: Value, verification: Option<Value>) -> Value {
     if let (Some(v), Some(obj)) = (verification, payload.as_object_mut()) {
         obj.insert("verification".to_string(), v);
@@ -1079,6 +1237,82 @@ mod tests {
         assert!(names.contains(&"troubleshoot_start"));
         assert!(names.contains(&"troubleshoot_respond"));
         assert!(names.contains(&"probe_model"));
+        assert!(names.contains(&"live_diagnose"));
+    }
+
+    #[test]
+    fn live_diagnose_listed_redacts_and_registers_no_write_actions() {
+        let (mut server, backup) = make_test_server("live_diagnose");
+
+        // Verify inputSchema in tools/list.
+        let list_resp = server
+            .handle_line(r#"{"jsonrpc":"2.0","id":20,"method":"tools/list"}"#)
+            .unwrap();
+        let live_tool = list_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "live_diagnose")
+            .expect("live_diagnose must be listed");
+        assert_eq!(live_tool["inputSchema"]["additionalProperties"], false);
+        assert_eq!(live_tool["inputSchema"]["properties"]["mock"]["type"], "boolean");
+
+        // Verify redaction, zero write_action tools, and output shape on sensitive telemetry.
+        let raw_with_secrets = json!({
+            "power_source": "Battery",
+            "current_refresh_rate_hz": 165,
+            "hostname": "LAPTOP-ASUS4060",
+            "config_path": "C:\\Users\\arjun\\AppData\\Local\\LaptopPowerSwitcher\\state.json",
+            "local_ip": "192.168.1.42",
+            "note": "GROQ_KEY=gsk_super_secret_mcp_999",
+            "gpus": [{
+                "name": "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+                "driver_version": "32.0.16.2140",
+                "pnp_device_id": "PCI\\VEN_10DE&DEV_25A0&SUBSYS_13EC1043",
+                "current_refresh_rate_hz": 165
+            }],
+            "vendor_services": [{
+                "name": "ASUSOptimization",
+                "status": "Running"
+            }]
+        });
+
+        let (diag, req) = execute_live_diagnose(&raw_with_secrets, true).unwrap();
+        assert!(req.tools.is_empty());
+
+        let req_str = serde_json::to_string(&req).unwrap();
+        assert!(!req_str.contains("arjun"));
+        assert!(!req_str.contains("LAPTOP-ASUS4060"));
+        assert!(!req_str.contains("192.168.1.42"));
+        assert!(!req_str.contains("gsk_super_secret_mcp_999"));
+        assert!(!req_str.contains("\"write_action\""));
+        assert!(req_str.contains("PCI\\\\VEN_10DE&DEV_25A0&SUBSYS_13EC1043"));
+
+        assert!(diag.get("confidence").is_some());
+        assert!(diag.get("summary").is_some());
+        assert!(diag.get("likely_root_causes").unwrap().is_array());
+        assert!(diag.get("safe_next_checks").unwrap().is_array());
+        assert!(diag.get("user_recommendations").unwrap().is_array());
+        assert!(diag["redaction_summary"]["total_redacted"].as_u64().unwrap() > 0);
+        let diag_str = serde_json::to_string(&diag).unwrap();
+        assert!(!diag_str.contains("gsk_super_secret_mcp_999"));
+        assert!(!diag_str.contains("arjun"));
+
+        // Verify synchronous MCP tools/call with mock: true creates no paused session or backup.
+        let call_resp = server
+            .handle_line(r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"live_diagnose","arguments":{"mock":true}}}"#)
+            .unwrap();
+        assert!(call_resp["result"]["isError"].is_null());
+        let call_json = parse_mcp_text_json(&call_resp);
+        assert!(call_json.get("confidence").is_some());
+        assert!(call_json.get("summary").is_some());
+        assert!(call_json.get("likely_root_causes").is_some());
+        assert!(call_json.get("safe_next_checks").is_some());
+        assert!(call_json.get("user_recommendations").is_some());
+        assert!(call_json.get("redaction_summary").is_some());
+        assert!(call_json.get("status").is_none());
+        assert!(server.sessions.is_empty());
+        assert!(!backup.exists());
     }
 
     #[test]
