@@ -88,13 +88,13 @@ pub struct BackupState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ActionSignature {
+pub(crate) struct ActionSignature {
     tool_name: String,
     canonical_args: String,
 }
 
 impl ActionSignature {
-    fn new(tool_name: &str, args: &Value) -> Self {
+    pub(crate) fn new(tool_name: &str, args: &Value) -> Self {
         Self {
             tool_name: tool_name.to_string(),
             canonical_args: serde_json::to_string(args).unwrap_or_default(),
@@ -130,10 +130,10 @@ pub struct Harness {
     pub max_steps: usize,
     pub backup_path: PathBuf,
     pub skip_sleep: bool,
-    observations: Vec<Observation>,
-    last_snapshot: Option<Value>,
-    last_failed_action: Option<ActionSignature>,
-    last_applied_action: Option<(ToolSpec, Value)>,
+    pub(crate) observations: Vec<Observation>,
+    pub(crate) last_snapshot: Option<Value>,
+    pub(crate) last_failed_action: Option<ActionSignature>,
+    pub(crate) last_applied_action: Option<(ToolSpec, Value)>,
 }
 
 impl Harness {
@@ -545,7 +545,7 @@ impl Harness {
         }
     }
 
-    fn build_sanitized_request(&mut self, step: usize, ui: &mut dyn HarnessUi) -> LlmRequest {
+    pub(crate) fn build_sanitized_request(&mut self, step: usize, ui: &mut dyn HarnessUi) -> LlmRequest {
         // Defense-in-depth: run redactor again right before anything leaves the laptop.
         let mut outbound_summary = RedactionSummary::default();
         let mut sanitized_obs = Vec::with_capacity(self.observations.len());
@@ -579,7 +579,7 @@ impl Harness {
         }
     }
 
-    fn perform_rollback(&mut self, ui: &mut dyn HarnessUi) -> String {
+    pub(crate) fn perform_rollback(&mut self, ui: &mut dyn HarnessUi) -> String {
         let Some((tool, args)) = self.last_applied_action.clone() else {
             return "Rolled back before applying any changes; environment untouched.".to_string();
         };
@@ -626,7 +626,7 @@ impl Harness {
     }
 }
 
-fn write_and_flush_backup(path: &Path, backup: &BackupState) -> std::io::Result<()> {
+pub(crate) fn write_and_flush_backup(path: &Path, backup: &BackupState) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -645,7 +645,7 @@ fn write_and_flush_backup(path: &Path, backup: &BackupState) -> std::io::Result<
     Ok(())
 }
 
-fn unix_timestamp() -> u64 {
+pub(crate) fn unix_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

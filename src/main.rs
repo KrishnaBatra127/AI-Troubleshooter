@@ -1,6 +1,7 @@
 mod cli;
 mod llm;
 mod manifest;
+mod mcp;
 mod mock_tools;
 mod model_probe;
 mod redactor;
@@ -20,6 +21,7 @@ use std::process::ExitCode;
 struct CliArgs {
     mock: bool,
     mock_revert: bool,
+    mcp: bool,
     live_probe: bool,
     probe_model: bool,
     retest_model: bool,
@@ -34,6 +36,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut args = CliArgs {
         mock: false,
         mock_revert: false,
+        mcp: false,
         live_probe: false,
         probe_model: false,
         retest_model: false,
@@ -52,6 +55,7 @@ fn parse_args() -> Result<CliArgs, String> {
                 args.mock = true;
                 args.mock_revert = true;
             }
+            "--mcp" => args.mcp = true,
             "--live-probe" => args.live_probe = true,
             "--probe-model" => args.probe_model = true,
             "--retest-model" => {
@@ -90,6 +94,7 @@ USAGE:
   ai-troubleshooter [OPTIONS]
 
 OPTIONS:
+  --mcp               Run MCP JSON-RPC 2.0 server over stdin/stdout (logs go to stderr)
   --live-probe        Run real non-Admin Windows power probe, redact, print JSON, and exit
   --probe-model       Run cached one-time synthetic probe for configured LLM and exit
   --retest-model      Force a fresh one-time synthetic model probe (updates model_profile.json)
@@ -121,6 +126,22 @@ fn main() -> ExitCode {
 
     if args.help {
         print_usage();
+        return ExitCode::SUCCESS;
+    }
+
+    if args.mcp {
+        let manifest = match Manifest::load_from_path(&args.manifest_path) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(e) = mcp::run_stdio_server(manifest, args.backup_path, args.mock, args.mock_revert)
+        {
+            eprintln!("error: MCP server I/O failure: {}", e);
+            return ExitCode::from(1);
+        }
         return ExitCode::SUCCESS;
     }
 
