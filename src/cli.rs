@@ -1,4 +1,4 @@
-use crate::llm::LlmRequest;
+use crate::llm::{DiagnosisReport, LlmRequest};
 use crate::model_probe::{is_length_truncated, ModelProfile};
 use crate::redactor::RedactionSummary;
 use crate::state_machine::{
@@ -49,7 +49,7 @@ pub fn print_model_probe_report(profile: &ModelProfile, cache_path: &Path, from_
 pub fn print_live_diagnose_report(
     model: &str,
     provider: &str,
-    diagnosis_raw: &str,
+    report: &DiagnosisReport,
     prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
     reasoning_tokens: Option<u32>,
@@ -67,45 +67,26 @@ pub fn print_live_diagnose_report(
     }
 
     println!("  ┌─ Diagnosis ────────────────────────────────────────────────");
-    let cleaned = crate::llm::strip_markdown_fences(diagnosis_raw);
-    if let Ok(parsed) = serde_json::from_str::<Value>(cleaned) {
-        if let Some(conf) = parsed.get("confidence").and_then(Value::as_str) {
-            println!("  │ Confidence: {}", conf);
-        }
-        if let Some(summary) = parsed.get("summary").and_then(Value::as_str) {
-            println!("  │ Summary:    {}", summary);
-        }
-        if let Some(causes) = parsed.get("likely_root_causes").and_then(Value::as_array) {
-            println!("  │ Likely root cause(s):");
-            if causes.is_empty() {
-                println!("  │   (none — telemetry looks normal)");
-            } else {
-                for c in causes {
-                    if let Some(s) = c.as_str() {
-                        println!("  │   - {}", s);
-                    }
-                }
-            }
-        }
-        if let Some(checks) = parsed.get("safe_next_checks").and_then(Value::as_array) {
-            println!("  │ Safe next read-only checks:");
-            for c in checks {
-                if let Some(s) = c.as_str() {
-                    println!("  │   - {}", s);
-                }
-            }
-        }
-        if let Some(recs) = parsed.get("user_recommendations").and_then(Value::as_array) {
-            println!("  │ User-facing recommendations:");
-            for r in recs {
-                if let Some(s) = r.as_str() {
-                    println!("  │   - {}", s);
-                }
-            }
-        }
+    println!("  │ Confidence: {}", report.confidence);
+    println!("  │ Summary:    {}", report.summary);
+    println!("  │ Likely root cause(s):");
+    if report.likely_root_causes.is_empty() {
+        println!("  │   (none — telemetry looks normal)");
     } else {
-        for line in cleaned.lines() {
-            println!("  │ {}", line);
+        for c in &report.likely_root_causes {
+            println!("  │   - {}", c);
+        }
+    }
+    if !report.safe_next_checks.is_empty() {
+        println!("  │ Safe next read-only checks:");
+        for c in &report.safe_next_checks {
+            println!("  │   - {}", c);
+        }
+    }
+    if !report.user_recommendations.is_empty() {
+        println!("  │ User-facing recommendations:");
+        for r in &report.user_recommendations {
+            println!("  │   - {}", r);
         }
     }
     println!("  └────────────────────────────────────────────────────────────");

@@ -1,4 +1,5 @@
 use crate::manifest::ToolSpec;
+use crate::redactor::Redactor;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
@@ -640,9 +641,92 @@ fn build_openai_payload(model: &str, request: &LlmRequest) -> Result<Value, LlmE
     }))
 }
 
+/// Structured read-only diagnosis returned by `live_diagnose` (CLI and MCP).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosisReport {
+    pub confidence: String,
+    pub summary: String,
+    pub likely_root_causes: Vec<String>,
+    pub safe_next_checks: Vec<String>,
+    pub user_recommendations: Vec<String>,
+}
+
+/// Extracts and parses a `DiagnosisReport` JSON object from raw LLM text.
+///
+/// Automatically trims whitespace, strips wrapping markdown code fences
+/// (```` ```json ... ``` ```` / ```` ``` ... ``` ````), and extracts a JSON object
+/// wrapped in leading/trailing prose. On failure, returns a clear fallback error
+/// with a safely redacted, truncated preview (never panics or leaks raw secrets).
+pub fn parse_diagnosis_response(raw: &str) -> Result<DiagnosisReport, String> {
+    let candidate = extract_json_object(raw);
+    serde_json::from_str::<DiagnosisReport>(candidate).map_err(|e| {
+        let mut redactor = Redactor::new();
+        let (safe_text, _) = redactor.redact_str(raw.trim());
+        let preview = truncate_chars(&safe_text, 200);
+        format!(
+            "Model returned non-JSON or truncated diagnosis output ({}). Check TROUBLESHOOTER_MODEL or increase max tokens. Preview (first 200 chars): \"{}\"",
+            e, preview
+        )
+    })
+}
+
+fn extract_json_object(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let unfenced = strip_markdown_fences(trimmed).trim();
+
+    if unfenced.starts_with('{') && unfenced.ends_with('}') {
+        return unfenced;
+    }
+
+    if let Some(start) = unfenced.find('{') {
+        let slice = &unfenced[start..];
+        let mut depth: usize = 0;
+        let mut in_string = false;
+        let mut escape = false;
+
+        for (idx, ch) in slice.char_indices() {
+            if in_string {
+                if escape {
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+
+            match ch {
+                '"' => in_string = true,
+                '{' => depth += 1,
+                '}' => {
+                    if depth > 0 {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &slice[..=idx];
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(last_close) = slice.rfind('}') {
+            if last_close > 0 {
+                return &slice[..=last_close];
+            }
+        }
+    }
+
+    unfenced
+}
+
 pub fn strip_markdown_fences(s: &str) -> &str {
     let trimmed = s.trim();
-    if let Some(rest) = trimmed.strip_prefix("```json") {
+    if let Some(rest) = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```JSON"))
+    {
         if let Some(inner) = rest.strip_suffix("```") {
             return inner.trim();
         }
@@ -889,5 +973,60 @@ mod tests {
             gemini.api_url,
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
         );
+    }
+
+    #[test]
+    fn diagnosis_parser_accepts_valid_raw_json() {
+        let raw = r#"{"confidence":"high","summary":"All nominal.","likely_root_causes":[],"safe_next_checks":["Check display Hz"],"user_recommendations":["No action needed"]}"#;
+        let report = parse_diagnosis_response(raw).expect("valid raw JSON should parse");
+        assert_eq!(report.confidence, "high");
+        assert_eq!(report.summary, "All nominal.");
+        assert!(report.likely_root_causes.is_empty());
+        assert_eq!(report.safe_next_checks, vec!["Check display Hz"]);
+        assert_eq!(report.user_recommendations, vec!["No action needed"]);
+    }
+
+    #[test]
+    fn diagnosis_parser_strips_markdown_json_fences() {
+        let raw = "  ```json\n{\n  \"confidence\": \"medium\",\n  \"summary\": \"Vendor service active.\",\n  \"likely_root_causes\": [\"ArmouryCrate running\"],\n  \"safe_next_checks\": [\"Check Events\"],\n  \"user_recommendations\": [\"Review power plan\"]\n}\n```  ";
+        let report = parse_diagnosis_response(raw).expect("fenced JSON should parse");
+        assert_eq!(report.confidence, "medium");
+        assert_eq!(report.likely_root_causes, vec!["ArmouryCrate running"]);
+    }
+
+    #[test]
+    fn diagnosis_parser_extracts_json_from_surrounding_prose() {
+        let raw = "Here is my analysis:\n{\"confidence\":\"low\",\"summary\":\"Unclear.\",\"likely_root_causes\":[\"Insufficient data\"],\"safe_next_checks\":[\"Run again on battery\"],\"user_recommendations\":[\"Monitor refresh rate\"]}\nHope this helps! {note}";
+        let report = parse_diagnosis_response(raw).expect("prose-wrapped JSON should parse");
+        assert_eq!(report.confidence, "low");
+        assert_eq!(report.summary, "Unclear.");
+    }
+
+    #[test]
+    fn diagnosis_parser_returns_fallback_error_on_truncated_or_non_json() {
+        let secret = "GROQ_KEY=gsk_leak_test_999";
+        let truncated = format!(
+            "{{\"confidence\":\"high\",\"summary\":\"Cut off {} {}",
+            secret,
+            "x".repeat(300)
+        );
+        let err = parse_diagnosis_response(&truncated).expect_err("truncated JSON must fail");
+        assert!(err.contains("non-JSON or truncated"));
+        assert!(err.contains("TROUBLESHOOTER_MODEL"));
+        assert!(err.contains("max tokens"));
+        assert!(err.contains("truncated"));
+        assert!(!err.contains("gsk_leak_test_999"));
+        assert!(err.contains("[REDACTED_SECRET]"));
+
+        let prose_only = "Sorry, I cannot diagnose that without more logs.";
+        let err2 = parse_diagnosis_response(prose_only).expect_err("plain prose must fail");
+        assert!(err2.contains("non-JSON or truncated"));
+        assert!(err2.contains("Sorry, I cannot diagnose"));
+
+        let missing_field = r#"{"confidence":"high","summary":"Missing arrays"}"#;
+        let err3 =
+            parse_diagnosis_response(missing_field).expect_err("missing required fields must fail");
+        assert!(err3.contains("non-JSON or truncated"));
+        assert!(err3.contains("missing field"));
     }
 }

@@ -130,6 +130,8 @@ Response payload (JSON string inside `result.content[0].text`):
 
 On probe or LLM failure, `tools/call` returns `isError: true` with a descriptive error message instead of crashing the `stdio` loop.
 
+`live_diagnose` automatically strips wrapping markdown code fences (```` ```json ... ``` ````) and surrounding prose when extracting the diagnosis JSON. If the model returns truncated, missing-field, or non-JSON output, both CLI and MCP return a clear fallback error (exit `1` in CLI, `isError: true` in MCP) with a safely redacted, 200-char preview and a suggestion to check `TROUBLESHOOTER_MODEL` or increase max tokens.
+
 ---
 
 ## Privacy & Redaction Guarantees

@@ -1,5 +1,5 @@
 use crate::llm::{
-    strip_markdown_fences, HttpLlmClient, HttpLlmConfig, LlmClient, LlmDecision, LlmRequest,
+    parse_diagnosis_response, HttpLlmClient, HttpLlmConfig, LlmClient, LlmDecision, LlmRequest,
     MockLlmClient, Observation,
 };
 use crate::manifest::{Manifest, ToolSpec, ToolType, UndoStrategy};
@@ -1088,40 +1088,20 @@ fn execute_live_diagnose(raw: &Value, use_mock: bool) -> Result<(Value, LlmReque
     }
 
     let config = HttpLlmConfig::from_env().map_err(|e| e.to_string())?;
+    let config_for_scrub = config.clone();
     let client = HttpLlmClient::new(config);
     let completion = client.complete_raw(&request).map_err(|e| e.to_string())?;
-    let cleaned = strip_markdown_fences(&completion.text);
+    let scrubbed_text = config_for_scrub.scrub_error(&completion.text);
+    let report = parse_diagnosis_response(&scrubbed_text)?;
 
-    let diagnosis = if let Ok(parsed) = serde_json::from_str::<Value>(cleaned) {
-        if parsed.is_object() {
-            json!({
-                "confidence": parsed.get("confidence").cloned().unwrap_or_else(|| json!("unknown")),
-                "summary": parsed.get("summary").cloned().unwrap_or_else(|| json!("")),
-                "likely_root_causes": parsed.get("likely_root_causes").cloned().unwrap_or_else(|| json!([])),
-                "safe_next_checks": parsed.get("safe_next_checks").cloned().unwrap_or_else(|| json!([])),
-                "user_recommendations": parsed.get("user_recommendations").cloned().unwrap_or_else(|| json!([])),
-                "redaction_summary": redaction_summary
-            })
-        } else {
-            json!({
-                "confidence": "unknown",
-                "summary": cleaned,
-                "likely_root_causes": [],
-                "safe_next_checks": [],
-                "user_recommendations": [],
-                "redaction_summary": redaction_summary
-            })
-        }
-    } else {
-        json!({
-            "confidence": "unknown",
-            "summary": cleaned,
-            "likely_root_causes": [],
-            "safe_next_checks": [],
-            "user_recommendations": [],
-            "redaction_summary": redaction_summary
-        })
-    };
+    let diagnosis = json!({
+        "confidence": report.confidence,
+        "summary": report.summary,
+        "likely_root_causes": report.likely_root_causes,
+        "safe_next_checks": report.safe_next_checks,
+        "user_recommendations": report.user_recommendations,
+        "redaction_summary": redaction_summary
+    });
 
     Ok((diagnosis, request))
 }

@@ -381,9 +381,19 @@ fn run_live_diagnose(preview: bool) -> ExitCode {
     // Step 4: Call configured LLM client (read-only, no tools registered).
     let model_name = config.model.clone();
     let provider_name = config.provider.as_str().to_string();
+    let config_for_scrub = config.clone();
     let client = HttpLlmClient::new(config);
     let completion = match client.complete_raw(&request) {
         Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return ExitCode::from(1);
+        }
+    };
+
+    let scrubbed_text = config_for_scrub.scrub_error(&completion.text);
+    let report = match llm::parse_diagnosis_response(&scrubbed_text) {
+        Ok(r) => r,
         Err(e) => {
             eprintln!("error: {}", e);
             return ExitCode::from(1);
@@ -394,7 +404,7 @@ fn run_live_diagnose(preview: bool) -> ExitCode {
     print_live_diagnose_report(
         &model_name,
         &provider_name,
-        &completion.text,
+        &report,
         completion.usage.prompt_tokens,
         completion.usage.completion_tokens,
         completion.usage.reasoning_tokens,
