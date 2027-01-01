@@ -147,9 +147,12 @@ Every outbound telemetry snapshot goes through a **two-pass `Redactor`** (`src/r
 
 ## Verification
 
-Run the read-only PowerShell smoke test (covers `cargo test --offline`, `cargo build --offline`, CLI `--live-diagnose --preview` or missing-key guard, and MCP `stdio` `live_diagnose` with `mock: true`):
+Run the read-only PowerShell smoke test (covers `cargo test --offline`, debug or release build, CLI `--live-diagnose --preview` or missing-key guard, and MCP `stdio` `live_diagnose` with `mock: true`):
 
 ```powershell
+# Debug build (default)
 powershell -ExecutionPolicy Bypass -File scripts/smoke-test.ps1
 
+# Release build (target\release\ai-troubleshooter.exe)
+powershell -ExecutionPolicy Bypass -File scripts/smoke-test.ps1 -Release
 ```
